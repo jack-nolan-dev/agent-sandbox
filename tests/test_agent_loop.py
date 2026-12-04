@@ -3,7 +3,7 @@ import pytest
 import agent
 import tools
 from agent import run_agent
-from config import READ_ONLY, RESEARCH_WRITER, SessionLimits, ToolsetConfig
+from config import FINANCE_ANALYST, READ_ONLY, RESEARCH_WRITER, SessionLimits, ToolsetConfig
 from fakes import FakeClient, FakeSession, response, text, tool_use
 
 
@@ -69,6 +69,13 @@ def test_disallowed_tool_never_shown_to_model(session):
     shown = [t["name"] for t in client.calls[0]["tools"]]
     assert shown == ["read_file"]
     assert "run_python" not in shown
+
+
+def test_finance_toolset_exposes_only_its_tools(session):
+    client = FakeClient([response("end_turn", text("ok"))])
+    run_agent("hi", FINANCE_ANALYST, session, client=client)
+    shown = {t["name"] for t in client.calls[0]["tools"]}
+    assert shown == {"get_stock_data", "write_file"}
 
 
 def test_disallowed_tool_rejected_if_called_anyway(session, spy_run_python):

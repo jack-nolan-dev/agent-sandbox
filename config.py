@@ -55,3 +55,9 @@ FULL_SANDBOX = ToolsetConfig(
     allowed_tools=["search_web", "write_file", "read_file", "run_python"],
     description="All general tools: search, file I/O, and Python execution.",
 )
+
+FINANCE_ANALYST = ToolsetConfig(
+    name="finance_analyst",
+    allowed_tools=["get_stock_data", "write_file"],
+    description="Read only market data plus writing a report. No code execution, no web search.",
+)

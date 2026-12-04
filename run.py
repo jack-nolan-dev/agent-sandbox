@@ -5,11 +5,13 @@
 #   python3 run.py
 #   python3 run.py --task "Summarize the requests library" --toolset research_writer
 #   python3 run.py -t "Compute the first 10 Fibonacci numbers" -s full_sandbox --approve --keep
+#   python3 run.py -t "Write a snapshot of AAPL to output/aapl.md" -s finance_analyst
 
 import argparse
 
 from agent import run_agent
 from config import (
+    FINANCE_ANALYST,
     FULL_SANDBOX,
     READ_ONLY,
     RESEARCH_WRITER,
@@ -21,6 +23,7 @@ TOOLSETS = {
     "research_writer": RESEARCH_WRITER,
     "read_only": READ_ONLY,
     "full_sandbox": FULL_SANDBOX,
+    "finance_analyst": FINANCE_ANALYST,
 }
 
 DEMO_TASK = (

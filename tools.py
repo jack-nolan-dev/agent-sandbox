@@ -13,6 +13,7 @@
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -312,6 +313,105 @@ def run_python(code: str, sandbox_dir: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Tool: get_stock_data (yfinance). Read only market data.
+# ---------------------------------------------------------------------------
+
+GET_STOCK_DATA_SCHEMA = {
+    "name": "get_stock_data",
+    "description": (
+        "Get a snapshot of market data for one stock ticker: last price, market "
+        "cap, trailing P/E, 52 week range, and the last 5 daily closes. "
+        "Data comes from Yahoo Finance via yfinance and may be delayed."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "ticker": {
+                "type": "string",
+                "description": "Ticker symbol, e.g. 'AAPL' or 'BRK.B'.",
+            },
+        },
+        "required": ["ticker"],
+    },
+}
+
+# 1 to 5 letters, optional class suffix like .B or -A
+TICKER_RE = re.compile(r"^[A-Z]{1,5}(?:[.-][A-Z]{1,2})?$")
+STOCK_DATA_TIMEOUT_S = 15
+
+
+def _load_yfinance():
+    """Import hook kept separate so tests can replace it."""
+    import logging
+    import yfinance
+    logging.getLogger("yfinance").setLevel(logging.CRITICAL)  # errors come back as strings instead
+    return yfinance
+
+
+def _fetch_stock_snapshot(ticker: str) -> dict:
+    yf = _load_yfinance()
+    t = yf.Ticker(ticker)
+
+    hist = t.history(period="5d", interval="1d", timeout=10)
+    closes = [
+        {"date": str(idx.date()) if hasattr(idx, "date") else str(idx), "close": round(float(v), 2)}
+        for idx, v in hist["Close"].tail(5).items()
+    ] if hist is not None and len(hist) else []
+
+    fast = t.fast_info
+    def _fi(key):
+        try:
+            v = fast[key]
+            return round(float(v), 2) if v is not None else None
+        except Exception:
+            return None
+
+    pe = None
+    try:
+        raw_pe = (t.info or {}).get("trailingPE")
+        pe = round(float(raw_pe), 2) if raw_pe is not None else None
+    except Exception:
+        pass
+
+    return {
+        "ticker": ticker,
+        "price": _fi("last_price"),
+        "market_cap": _fi("market_cap"),
+        "pe_ratio": pe,
+        "week52_low": _fi("year_low"),
+        "week52_high": _fi("year_high"),
+        "last_5_closes": closes,
+    }
+
+
+def get_stock_data(ticker: str, sandbox_dir: str) -> str:
+    """Return a JSON snapshot for a ticker, or an ERROR string. Never raises."""
+    if not isinstance(ticker, str):
+        return "ERROR: ticker must be a string."
+    symbol = ticker.upper()
+    if not TICKER_RE.fullmatch(symbol):
+        return f"ERROR: invalid ticker '{ticker[:20]}'. Expected 1 to 5 letters, optional .X or -X suffix."
+
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        data = pool.submit(_fetch_stock_snapshot, symbol).result(timeout=STOCK_DATA_TIMEOUT_S)
+    except FutureTimeout:
+        return f"ERROR: stock data request for {symbol} timed out ({STOCK_DATA_TIMEOUT_S}s)."
+    except ImportError:
+        return "ERROR: yfinance is not installed."
+    except Exception as e:
+        return f"ERROR: could not fetch data for {symbol}: {type(e).__name__}"
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    if data["price"] is None and not data["last_5_closes"]:
+        return f"ERROR: no market data found for {symbol}."
+    return json.dumps(data, default=str)
+
+
+# ---------------------------------------------------------------------------
 # TOOL_REGISTRY: tool name -> {schema, fn}
 # ---------------------------------------------------------------------------
 
@@ -320,4 +420,5 @@ TOOL_REGISTRY: dict[str, dict] = {
     "read_file":      {"schema": READ_FILE_SCHEMA,      "fn": read_file},
     "search_web":     {"schema": SEARCH_WEB_SCHEMA,     "fn": search_web},
     "run_python":     {"schema": RUN_PYTHON_SCHEMA,     "fn": run_python},
+    "get_stock_data": {"schema": GET_STOCK_DATA_SCHEMA, "fn": get_stock_data},
 }
