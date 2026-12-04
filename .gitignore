@@ -1,0 +1,23 @@
+# Secrets
+.env
+.env.local
+
+# Sandbox output (temp dirs cleaned up, but just in case)
+sandbox_tmp*/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# macOS
+.DS_Store
+
+# Virtualenv / test cache
+.venv/
+.pytest_cache/
+
+# Private notes and run artifacts
+session-notes.md
+output/
+*.log
