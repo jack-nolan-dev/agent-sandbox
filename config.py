@@ -1,28 +1,42 @@
 # config.py
-# Defines what tools a session is allowed to use.
-# The agent loop reads this at startup — if a tool isn't listed here,
-# Claude never sees it and cannot call it.
+# Defines what a session is allowed to do.
+#
+# ToolsetConfig: which tools exist for the model. A tool that is not listed is
+# never shown to the model, and a call to it is rejected by the agent loop.
+#
+# SessionLimits: hard budgets the agent loop enforces on every run.
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
-@dataclass
+@dataclass(frozen=True)
 class ToolsetConfig:
     """
-    Configuration for a single agent session.
-
-    name        - human-readable label for this session
-    allowed_tools - list of tool names the agent can use
-                    must match keys in the TOOL_REGISTRY in tools.py
-    description - optional note on what this session is for
+    name          - human readable label for this session
+    allowed_tools - tool names the agent can use (keys of TOOL_REGISTRY in tools.py)
+    description   - optional note on what this session is for
     """
     name: str
     allowed_tools: list[str]
     description: str = ""
 
 
-# --- Preset configs ---
-# Define reusable configs here. Pass one into the agent at startup.
+@dataclass(frozen=True)
+class SessionLimits:
+    """
+    max_iterations   - model calls per run
+    max_tool_calls   - tool executions per run, across all iterations
+    max_output_chars - longest tool result passed back to the model (longer results are truncated)
+    """
+    max_iterations: int = 10
+    max_tool_calls: int = 20
+    max_output_chars: int = 10_000
+
+
+DEFAULT_LIMITS = SessionLimits()
+
+
+# --- Preset toolsets ---
 
 RESEARCH_WRITER = ToolsetConfig(
     name="research_writer",
@@ -39,5 +53,5 @@ READ_ONLY = ToolsetConfig(
 FULL_SANDBOX = ToolsetConfig(
     name="full_sandbox",
     allowed_tools=["search_web", "write_file", "read_file", "run_python"],
-    description="All tools enabled — search, file I/O, and Python execution.",
+    description="All general tools: search, file I/O, and Python execution.",
 )
