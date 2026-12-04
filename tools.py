@@ -2,12 +2,14 @@
 # Tool implementations + schemas for the agent sandbox.
 #
 # Each tool has two parts:
-#   1. A JSON schema — describes the tool to Claude (name, what it does, what args it takes)
-#   2. A Python function — the actual implementation that runs when Claude calls the tool
+#   1. A JSON schema that describes the tool to Claude (name, purpose, arguments)
+#   2. A Python function that runs when Claude calls the tool
 #
-# The TOOL_REGISTRY maps tool names to both parts.
-# The agent loop uses this registry to (a) tell Claude what tools exist,
-# and (b) dispatch tool calls to the right function.
+# TOOL_REGISTRY maps tool names to both parts. The agent loop only exposes
+# the subset of tools named in the session's ToolsetConfig.
+#
+# Every tool function returns a string and never raises for expected failures:
+# errors come back to the model as "ERROR: ..." strings.
 
 import json
 import os
@@ -15,11 +17,43 @@ import subprocess
 import tempfile
 import urllib.request
 
+# ---------------------------------------------------------------------------
+# Path confinement
+# ---------------------------------------------------------------------------
+
+
+class SandboxPathError(ValueError):
+    """Raised when a requested path would resolve outside the sandbox."""
+
+
+def resolve_in_sandbox(path: str, sandbox_dir: str) -> str:
+    """
+    Resolve a model-supplied relative path to an absolute path inside sandbox_dir.
+
+    Rejects:
+      - empty paths and paths containing NUL bytes
+      - absolute paths and home-relative paths (~)
+      - anything that resolves outside the sandbox after following symlinks
+        and normalizing '..' (checked with os.path.commonpath, not a string
+        prefix, so '<sandbox>_evil' is not treated as inside '<sandbox>')
+    """
+    if not isinstance(path, str) or not path.strip():
+        raise SandboxPathError("Path must be a non-empty string.")
+    if "\x00" in path:
+        raise SandboxPathError("Path contains a NUL byte.")
+    if os.path.isabs(path) or path.startswith("~"):
+        raise SandboxPathError(f"Absolute paths are not allowed: '{path}'.")
+
+    root = os.path.realpath(sandbox_dir)
+    full = os.path.realpath(os.path.join(root, path))
+
+    if os.path.commonpath([root, full]) != root:
+        raise SandboxPathError(f"Path '{path}' resolves outside the sandbox.")
+    return full
+
 
 # ---------------------------------------------------------------------------
 # Tool: write_file
-# Writes content to a file inside the sandbox directory.
-# Rejects any path that tries to escape the sandbox (e.g. ../../etc/passwd).
 # ---------------------------------------------------------------------------
 
 WRITE_FILE_SCHEMA = {
@@ -47,16 +81,15 @@ WRITE_FILE_SCHEMA = {
 
 def write_file(path: str, content: str, sandbox_dir: str) -> str:
     """Write content to a sandboxed file path. Returns a status message."""
-    # Resolve the full path and confirm it stays inside the sandbox
-    full_path = os.path.realpath(os.path.join(sandbox_dir, path))
-    sandbox_root = os.path.realpath(sandbox_dir)
+    try:
+        full_path = resolve_in_sandbox(path, sandbox_dir)
+    except SandboxPathError as e:
+        return f"ERROR: {e} Write rejected."
 
-    if not full_path.startswith(sandbox_root):
-        return f"ERROR: Path '{path}' attempts to escape the sandbox. Write rejected."
+    if os.path.isdir(full_path):
+        return f"ERROR: '{path}' is a directory."
 
-    # Create any needed subdirectories (e.g. output/ in output/summary.txt)
     os.makedirs(os.path.dirname(full_path), exist_ok=True)
-
     with open(full_path, "w") as f:
         f.write(content)
 
@@ -65,8 +98,6 @@ def write_file(path: str, content: str, sandbox_dir: str) -> str:
 
 # ---------------------------------------------------------------------------
 # Tool: read_file
-# Reads a file from inside the sandbox directory.
-# Same path-escape check as write_file.
 # ---------------------------------------------------------------------------
 
 READ_FILE_SCHEMA = {
@@ -90,23 +121,20 @@ READ_FILE_SCHEMA = {
 
 def read_file(path: str, sandbox_dir: str) -> str:
     """Read a file from a sandboxed path. Returns file contents or an error."""
-    full_path = os.path.realpath(os.path.join(sandbox_dir, path))
-    sandbox_root = os.path.realpath(sandbox_dir)
+    try:
+        full_path = resolve_in_sandbox(path, sandbox_dir)
+    except SandboxPathError as e:
+        return f"ERROR: {e} Read rejected."
 
-    if not full_path.startswith(sandbox_root):
-        return f"ERROR: Path '{path}' attempts to escape the sandbox. Read rejected."
-
-    if not os.path.exists(full_path):
+    if not os.path.isfile(full_path):
         return f"ERROR: File '{path}' does not exist in the sandbox."
 
-    with open(full_path, "r") as f:
+    with open(full_path, "r", errors="replace") as f:
         return f.read()
 
 
 # ---------------------------------------------------------------------------
-# Tool: search_web
-# Real web search via Tavily API. Falls back to a note if the key is missing.
-# Requires TAVILY_API_KEY environment variable.
+# Tool: search_web (Tavily). Requires TAVILY_API_KEY.
 # ---------------------------------------------------------------------------
 
 SEARCH_WEB_SCHEMA = {
@@ -129,10 +157,7 @@ SEARCH_WEB_SCHEMA = {
 
 
 def search_web(query: str, sandbox_dir: str) -> str:
-    """
-    Live web search via Tavily API.
-    sandbox_dir is accepted for interface consistency but not used here.
-    """
+    """Live web search via the Tavily API. sandbox_dir is unused."""
     api_key = os.environ.get("TAVILY_API_KEY")
     if not api_key:
         return "ERROR: TAVILY_API_KEY environment variable not set."
@@ -155,19 +180,17 @@ def search_web(query: str, sandbox_dir: str) -> str:
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except Exception as e:
-        return f"ERROR: Tavily request failed — {e}"
+        return f"ERROR: Tavily request failed: {type(e).__name__}"
 
     results = data.get("results", [])
     if not results:
         return f"No results found for query: '{query}'"
 
-    # Format results as a readable block
     lines = []
     for r in results:
         lines.append(f"### {r.get('title', 'Untitled')}")
         lines.append(r.get("content", "").strip())
         lines.append("")
-
     return "\n".join(lines).strip()
 
 
@@ -231,14 +254,12 @@ def run_python(code: str, sandbox_dir: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# TOOL_REGISTRY
-# Maps tool name → { "schema": ..., "fn": ... }
-# The agent loop uses this to build Claude's tool list and dispatch calls.
+# TOOL_REGISTRY: tool name -> {schema, fn}
 # ---------------------------------------------------------------------------
 
 TOOL_REGISTRY: dict[str, dict] = {
-    "write_file": {"schema": WRITE_FILE_SCHEMA, "fn": write_file},
-    "read_file":  {"schema": READ_FILE_SCHEMA,  "fn": read_file},
-    "search_web": {"schema": SEARCH_WEB_SCHEMA, "fn": search_web},
-    "run_python": {"schema": RUN_PYTHON_SCHEMA,  "fn": run_python},
+    "write_file":     {"schema": WRITE_FILE_SCHEMA,     "fn": write_file},
+    "read_file":      {"schema": READ_FILE_SCHEMA,      "fn": read_file},
+    "search_web":     {"schema": SEARCH_WEB_SCHEMA,     "fn": search_web},
+    "run_python":     {"schema": RUN_PYTHON_SCHEMA,     "fn": run_python},
 }
