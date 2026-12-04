@@ -13,8 +13,9 @@
 
 import json
 import os
+import signal
 import subprocess
-import tempfile
+import sys
 import urllib.request
 
 # ---------------------------------------------------------------------------
@@ -196,9 +197,16 @@ def search_web(query: str, sandbox_dir: str) -> str:
 
 # ---------------------------------------------------------------------------
 # Tool: run_python
-# Executes a Python code string in a subprocess inside the sandbox directory.
-# Uses a separate process (not eval/exec) for real isolation.
-# Output is captured and returned. Hard timeout: 10 seconds.
+#
+# Runs model-written code in a separate `python -I` process with:
+#   - a scrubbed environment (no API keys, minimal PATH)
+#   - cwd set to the sandbox directory
+#   - resource limits set in the child before exec (CPU, file size, open files)
+#   - a wall-clock timeout that kills the whole process group
+#   - truncated output
+#
+# This is process isolation, NOT a security boundary. The child runs as your
+# user: it can read any file you can read and it can use the network.
 # ---------------------------------------------------------------------------
 
 RUN_PYTHON_SCHEMA = {
@@ -220,37 +228,87 @@ RUN_PYTHON_SCHEMA = {
     },
 }
 
+RUN_PYTHON_TIMEOUT_S = 10          # wall clock
+RUN_PYTHON_CPU_S = 5               # RLIMIT_CPU
+RUN_PYTHON_MAX_FILE_BYTES = 10 * 1024 * 1024   # RLIMIT_FSIZE, 10 MB
+RUN_PYTHON_MAX_OPEN_FILES = 64     # RLIMIT_NOFILE
+RUN_PYTHON_MAX_MEMORY_BYTES = 512 * 1024 * 1024  # RLIMIT_AS, best effort (not enforced on macOS)
+RUN_PYTHON_MAX_OUTPUT_CHARS = 8_000
+SAFE_PATH = "/usr/bin:/bin"
+
+
+def _scrubbed_env(sandbox_dir: str) -> dict:
+    """The only environment the child process sees."""
+    return {
+        "PATH": SAFE_PATH,
+        "HOME": sandbox_dir,
+        "TMPDIR": sandbox_dir,
+        "LANG": "C.UTF-8",
+        "PYTHONIOENCODING": "utf-8",
+    }
+
+
+def _apply_limits():
+    """Runs in the child between fork and exec. Each limit is best effort."""
+    import resource
+
+    limits = [
+        (resource.RLIMIT_CPU, RUN_PYTHON_CPU_S),
+        (resource.RLIMIT_FSIZE, RUN_PYTHON_MAX_FILE_BYTES),
+        (resource.RLIMIT_NOFILE, RUN_PYTHON_MAX_OPEN_FILES),
+        (resource.RLIMIT_CORE, 0),
+    ]
+    if sys.platform != "darwin":
+        limits.append((resource.RLIMIT_AS, RUN_PYTHON_MAX_MEMORY_BYTES))
+
+    for which, value in limits:
+        try:
+            resource.setrlimit(which, (value, value))
+        except (ValueError, OSError):
+            pass
+
+
+def _truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n...[truncated {len(text) - limit} chars]"
+
 
 def run_python(code: str, sandbox_dir: str) -> str:
-    """
-    Write the code to a temp file inside the sandbox and run it in a subprocess.
-    Captures stdout + stderr. Enforces a 10-second timeout.
-    """
-    # Write code to a temp file inside the sandbox
-    tmp = tempfile.NamedTemporaryFile(
-        mode="w", suffix=".py", dir=sandbox_dir, delete=False
-    )
-    tmp.write(code)
-    tmp.close()
+    """Run code via stdin in an isolated-mode interpreter. Returns output or an error."""
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=sandbox_dir,
+            env=_scrubbed_env(sandbox_dir),
+            preexec_fn=_apply_limits,
+            start_new_session=True,  # own process group, so timeout kills children too
+        )
+    except Exception as e:
+        return f"ERROR: could not start Python: {type(e).__name__}: {e}"
 
     try:
-        result = subprocess.run(
-            ["python3", tmp.name],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            cwd=sandbox_dir,
-        )
-        output = result.stdout
-        if result.stderr:
-            output += f"\nSTDERR:\n{result.stderr}"
-        return output if output.strip() else "(code ran with no output)"
+        stdout, stderr = proc.communicate(code, timeout=RUN_PYTHON_TIMEOUT_S)
     except subprocess.TimeoutExpired:
-        return "ERROR: Code execution timed out (10s limit)."
-    except Exception as e:
-        return f"ERROR: {type(e).__name__}: {e}"
-    finally:
-        os.unlink(tmp.name)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        return f"ERROR: Code execution timed out ({RUN_PYTHON_TIMEOUT_S}s limit)."
+
+    output = stdout
+    if stderr:
+        output += f"\nSTDERR:\n{stderr}"
+    if proc.returncode and proc.returncode < 0:
+        output += f"\n[process killed by signal {-proc.returncode}]"
+    if not output.strip():
+        output = "(code ran with no output)"
+    return _truncate(output, RUN_PYTHON_MAX_OUTPUT_CHARS)
 
 
 # ---------------------------------------------------------------------------
